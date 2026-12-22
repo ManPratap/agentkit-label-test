@@ -1,52 +1,91 @@
 name: Apply PR labels after validation
+
+# Runs from main with write access. Never checks out or runs PR code.
 on:
   workflow_run:
     workflows: [Validate PR Contribution]
     types: [completed]
 
+permissions: {}
+
+concurrency:
+  group: label-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
 jobs:
   label:
-    if: github.event.workflow_run.conclusion != 'cancelled'
+    # "skipped" = title doesn't start with feat:, "action_required" = run not approved yet
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/validate-pr.yml' &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
+      actions: read
       issues: write
       pull-requests: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPO: ${{ github.repository }}
       HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
       CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-      RUN_ID: ${{ github.event.workflow_run.id }}
     steps:
-      - name: Resolve PR number from the trusted head SHA
+      - name: Find the one open PR whose head is this commit
         run: |
-          PR=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq '.[0].number')
+          gh api -X GET "repos/$REPO/pulls" -f state=open -f per_page=100 -f head="$HEAD_OWNER:$HEAD_BRANCH" > /tmp/prs.json
+          PR=$(jq -r --arg sha "$HEAD_SHA" '[.[] | select(.head.sha == $sha and .base.ref == "main") | .number] | if length == 1 then .[0] else empty end' /tmp/prs.json)
           if ! [[ "$PR" =~ ^[0-9]+$ ]]; then
-            echo "No PR found for ${HEAD_SHA}"
-            exit 1
+            echo "::notice::No single open PR has $HEAD_SHA as its latest commit. A newer run will label it."
+            exit 0
           fi
           echo "PR=$PR" >> "$GITHUB_ENV"
 
-      - name: Read warnings flag as data (optional)
+      - name: Check whether the PR touches .github
+        id: files
+        if: env.PR != ''
+        run: |
+          # A PR can edit validate-pr.yml, so its own "success" only counts if it left .github alone.
+          TOTAL=$(gh api "repos/$REPO/pulls/$PR" --jq .changed_files)
+          gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)' > /tmp/files.txt
+          if [ "$TOTAL" -ge 3000 ] || grep -q '^\.github/' /tmp/files.txt; then
+            echo "TRUSTED=no" >> "$GITHUB_ENV"
+          else
+            echo "TRUSTED=yes" >> "$GITHUB_ENV"
+          fi
+
+      - name: Read the warnings flag (0 or 1, never executed)
+        if: env.PR != ''
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           name: pr-warnings
-          run-id: ${{ env.RUN_ID }}
+          path: warnings
+          run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Apply labels
+        if: env.PR != ''
         run: |
-          WARN=$(cat warnings.txt 2>/dev/null || echo 0)
-          case "$WARN" in 0|1) ;; *) WARN=0 ;; esac
-
-          gh pr edit "$PR" --repo "$REPO" --add-label agentkit-challenge
-          gh pr edit "$PR" --repo "$REPO" --remove-label passing-checks --remove-label failing-checks --remove-label requested-improvements 2>/dev/null || true
-
-          if [ "$CONCLUSION" != "success" ]; then
-            gh pr edit "$PR" --repo "$REPO" --add-label failing-checks
-          elif [ "$WARN" = "1" ]; then
-            gh pr edit "$PR" --repo "$REPO" --add-label requested-improvements
+          WARN=$(head -c 1 warnings/warnings.txt 2>/dev/null || true)
+          if [ "$TRUSTED" != yes ]; then
+            RESULT=""
+          elif [ "$CONCLUSION" != success ]; then
+            RESULT=failing-checks
+          elif [ "$WARN" = 0 ]; then
+            RESULT=passing-checks
+          elif [ "$WARN" = 1 ]; then
+            RESULT=requested-improvements
           else
-            gh pr edit "$PR" --repo "$REPO" --add-label passing-checks
+            echo "::error::Validation passed but the warnings flag is missing."
+            exit 1
           fi
+
+          # One call per label: gh drops the whole edit if any name is missing from the repo.
+          for L in passing-checks failing-checks requested-improvements; do
+            [ "$L" = "$RESULT" ] || gh pr edit "$PR" --repo "$REPO" --remove-label "$L" || true
+          done
+          gh pr edit "$PR" --repo "$REPO" --add-label agentkit-challenge
+          [ -z "$RESULT" ] || gh pr edit "$PR" --repo "$REPO" --add-label "$RESULT"

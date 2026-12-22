@@ -1,8 +1,8 @@
 name: Validate PR Contribution
 
 # Phase 1 — structural validation.
-# Runs on every PR that touches kits/. Posts a single auto-updating comment
-# with errors/warnings/info, and manages the following labels:
+# Runs on every PR that touches kits/ with a read-only token. The result is in the
+# run summary. label-after-validate.yml then sets these labels from main:
 #   - passing-checks         → zero errors found
 #   - requested-improvements → warnings present but no hard errors
 #   - failing-checks         → one or more hard errors found
@@ -41,7 +41,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-          allow-unsafe-pr-checkout: true
 
       - name: Fetch base branch
         run: git fetch origin ${{ github.event.pull_request.base.ref }}
@@ -318,48 +317,15 @@ jobs:
 
           echo "=== ALL CHECKS PASSED ==="
 
-      - name: Post validation results as PR comment
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          SUMMARY_FILE="/tmp/pr_validation_summary.md"
-          PR_NUMBER="${{ github.event.pull_request.number }}"
-          REPO="${{ github.repository }}"
-
-          if [ ! -f "$SUMMARY_FILE" ]; then
-            echo "No summary file found, skipping comment."
-            exit 0
-          fi
-
-          COMMENT_ID=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
-            --jq '.[] | select(.user.type == "Bot" and (.body | startswith("## :robot_face: AgentKit Structural Validation"))) | .id' \
-            | head -1)
-
-          if [ -n "$COMMENT_ID" ]; then
-            gh api "repos/$REPO/issues/comments/$COMMENT_ID" \
-              --method PATCH \
-              -f body="$(cat "$SUMMARY_FILE")"
-          else
-            gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
-              --method POST \
-              -f body="$(cat "$SUMMARY_FILE")"
-          fi
-
-      - name: Write warnings flag
+      - name: Save the warnings flag for label-after-validate.yml
         if: always()
         run: |
-          mkdir -p out
-          if grep -q ":warning: Warnings" /tmp/pr_validation_summary.md; then echo 1; else echo 0; fi > out/warnings.txt
-      - uses: actions/upload-artifact@v4
+          mkdir -p "$RUNNER_TEMP/out"
+          if grep -q ":warning: Warnings" /tmp/pr_validation_summary.md; then echo 1; else echo 0; fi > "$RUNNER_TEMP/out/warnings.txt"
+
+      - name: Upload the warnings flag
         if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: pr-warnings
-          path: out/warnings.txt
-      - name: Fail job if validation errored
-        if: always()
-        run: |
-          if [ "${{ steps.validate.outcome }}" != "success" ]; then
-            echo "::error::Structural validation reported errors. See the PR comment for the full list."
-            exit 1
-          fi
+          path: ${{ runner.temp }}/out/warnings.txt
