@@ -1,8 +1,8 @@
 name: Validate PR Contribution
 
 # Phase 1 — structural validation.
-# Runs on every PR that touches kits/. Posts a single auto-updating comment
-# with errors/warnings/info, and manages the following labels:
+# Runs on every PR that touches kits/ with a read-only token. The result is in the
+# run summary. label-after-validate.yml then sets these labels from main:
 #   - passing-checks         → zero errors found
 #   - requested-improvements → warnings present but no hard errors
 #   - failing-checks         → one or more hard errors found
@@ -21,7 +21,7 @@ name: Validate PR Contribution
 #     apps/.env.example                 ← REQUIRED (kits only)
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
     paths:
       - 'kits/**'
@@ -34,8 +34,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: write
-      issues: write
 
     steps:
       - name: Checkout PR head
@@ -43,7 +41,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-          allow-unsafe-pr-checkout: true
 
       - name: Fetch base branch
         run: git fetch origin ${{ github.event.pull_request.base.ref }}
@@ -320,109 +317,15 @@ jobs:
 
           echo "=== ALL CHECKS PASSED ==="
 
-      - name: Post validation results as PR comment
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          SUMMARY_FILE="/tmp/pr_validation_summary.md"
-          PR_NUMBER="${{ github.event.pull_request.number }}"
-          REPO="${{ github.repository }}"
-
-          if [ ! -f "$SUMMARY_FILE" ]; then
-            echo "No summary file found, skipping comment."
-            exit 0
-          fi
-
-          COMMENT_ID=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
-            --jq '.[] | select(.user.type == "Bot" and (.body | startswith("## :robot_face: AgentKit Structural Validation"))) | .id' \
-            | head -1)
-
-          if [ -n "$COMMENT_ID" ]; then
-            gh api "repos/$REPO/issues/comments/$COMMENT_ID" \
-              --method PATCH \
-              -f body="$(cat "$SUMMARY_FILE")"
-          else
-            gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
-              --method POST \
-              -f body="$(cat "$SUMMARY_FILE")"
-          fi
-
-      - name: Ensure all required labels exist in repo
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          REPO="${{ github.repository }}"
-          declare -A LABELS
-          LABELS["passing-checks"]="0e8a16:All structural validation checks passed"
-          LABELS["requested-improvements"]="e4a11b:Validation passed with warnings — improvements requested"
-          LABELS["failing-checks"]="d73a4a:One or more structural validation checks failed"
-          LABELS["agentkit-challenge"]="1d76db:Submitted as part of the AgentKit Challenge"
-          LABELS["challenge-failed"]="b60205:Challenge deadline exceeded with unresolved failures"
-
-          for LABEL in "${!LABELS[@]}"; do
-            IFS=':' read -r COLOR DESCRIPTION <<< "${LABELS[$LABEL]}"
-            if ! gh api "repos/$REPO/labels/$LABEL" --silent 2>/dev/null; then
-              gh api "repos/$REPO/labels" \
-                --method POST \
-                -f name="$LABEL" \
-                -f color="$COLOR" \
-                -f description="$DESCRIPTION" 2>/dev/null || true
-            fi
-          done
-
-      - name: Manage labels and reviewer
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PR_NUMBER="${{ github.event.pull_request.number }}"
-          REPO="${{ github.repository }}"
-          OUTCOME="${{ steps.validate.outcome }}"
-          WARN_COUNT=$(grep -c "^- " /tmp/pr_validation_summary.md 2>/dev/null | head -1 || echo "0")
-
-          # Always apply agentkit-challenge
-          gh pr edit "$PR_NUMBER" --add-label "agentkit-challenge" --repo "$REPO" || true
-
-          if [ "$OUTCOME" = "success" ]; then
-            if grep -q ":warning: Warnings" /tmp/pr_validation_summary.md 2>/dev/null; then
-              gh pr edit "$PR_NUMBER" --add-label "requested-improvements" --repo "$REPO" || true
-              gh pr edit "$PR_NUMBER" --remove-label "passing-checks" --repo "$REPO" 2>/dev/null || true
-              gh pr edit "$PR_NUMBER" --remove-label "failing-checks" --repo "$REPO" 2>/dev/null || true
-            else
-              gh pr edit "$PR_NUMBER" --add-label "passing-checks" --repo "$REPO" || true
-              gh pr edit "$PR_NUMBER" --remove-label "failing-checks" --repo "$REPO" 2>/dev/null || true
-              gh pr edit "$PR_NUMBER" --remove-label "requested-improvements" --repo "$REPO" 2>/dev/null || true
-            fi
-          else
-            gh pr edit "$PR_NUMBER" --add-label "failing-checks" --repo "$REPO" || true
-            gh pr edit "$PR_NUMBER" --remove-label "passing-checks" --repo "$REPO" 2>/dev/null || true
-            gh pr edit "$PR_NUMBER" --remove-label "requested-improvements" --repo "$REPO" 2>/dev/null || true
-
-            # Assign reviewer
-            gh api "repos/$REPO/pulls/$PR_NUMBER/requested_reviewers" \
-              --method POST \
-              -f 'reviewers[]=amanintech' 2>/dev/null || true
-
-            # Record failure timestamp for expiry workflow
-            FAIL_TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-            EXISTING=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
-              --jq '.[] | select(.body | contains("agentkit-challenge-failed-at")) | .id' \
-              | head -1)
-
-            if [ -z "$EXISTING" ]; then
-              printf "%s\n" "<!-- agentkit-challenge-failed-at: $FAIL_TIMESTAMP -->" "" "Failure recorded at $FAIL_TIMESTAMP UTC. If this PR is not fixed within 4 weeks it will be automatically closed." > /tmp/fail_comment.md
-              gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
-                --method POST \
-                -f body="$(cat /tmp/fail_comment.md)" || true
-            fi
-          fi
-
-      - name: Fail job if validation errored
+      - name: Save the warnings flag for label-after-validate.yml
         if: always()
         run: |
-          if [ "${{ steps.validate.outcome }}" != "success" ]; then
-            echo "::error::Structural validation reported errors. See the PR comment for the full list."
-            exit 1
-          fi
+          mkdir -p "$RUNNER_TEMP/out"
+          if grep -q ":warning: Warnings" /tmp/pr_validation_summary.md; then echo 1; else echo 0; fi > "$RUNNER_TEMP/out/warnings.txt"
+
+      - name: Upload the warnings flag
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-warnings
+          path: ${{ runner.temp }}/out/warnings.txt
