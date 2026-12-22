@@ -123,3 +123,4 @@ kits/rubric-evidence-checker/
 ## Disclaimer
 
 This tool only gives feedback on rubric coverage. It doesn't write assignments, guarantee marks or replace your teacher's judgement. Check your university's rules on using AI tools before you use it for graded work.
+after policy
