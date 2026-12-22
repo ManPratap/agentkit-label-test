@@ -21,7 +21,7 @@ name: Validate PR Contribution
 #     apps/.env.example                 ← REQUIRED (kits only)
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
     paths:
       - 'kits/**'
@@ -34,8 +34,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: write
-      issues: write
 
     steps:
       - name: Checkout PR head
@@ -348,77 +346,16 @@ jobs:
               -f body="$(cat "$SUMMARY_FILE")"
           fi
 
-      - name: Ensure all required labels exist in repo
+      - name: Write warnings flag
         if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          REPO="${{ github.repository }}"
-          declare -A LABELS
-          LABELS["passing-checks"]="0e8a16:All structural validation checks passed"
-          LABELS["requested-improvements"]="e4a11b:Validation passed with warnings — improvements requested"
-          LABELS["failing-checks"]="d73a4a:One or more structural validation checks failed"
-          LABELS["agentkit-challenge"]="1d76db:Submitted as part of the AgentKit Challenge"
-          LABELS["challenge-failed"]="b60205:Challenge deadline exceeded with unresolved failures"
-
-          for LABEL in "${!LABELS[@]}"; do
-            IFS=':' read -r COLOR DESCRIPTION <<< "${LABELS[$LABEL]}"
-            if ! gh api "repos/$REPO/labels/$LABEL" --silent 2>/dev/null; then
-              gh api "repos/$REPO/labels" \
-                --method POST \
-                -f name="$LABEL" \
-                -f color="$COLOR" \
-                -f description="$DESCRIPTION" 2>/dev/null || true
-            fi
-          done
-
-      - name: Manage labels and reviewer
+          mkdir -p out
+          if grep -q ":warning: Warnings" /tmp/pr_validation_summary.md; then echo 1; else echo 0; fi > out/warnings.txt
+      - uses: actions/upload-artifact@v4
         if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PR_NUMBER="${{ github.event.pull_request.number }}"
-          REPO="${{ github.repository }}"
-          OUTCOME="${{ steps.validate.outcome }}"
-          WARN_COUNT=$(grep -c "^- " /tmp/pr_validation_summary.md 2>/dev/null | head -1 || echo "0")
-
-          # Always apply agentkit-challenge
-          gh pr edit "$PR_NUMBER" --add-label "agentkit-challenge" --repo "$REPO" || true
-
-          if [ "$OUTCOME" = "success" ]; then
-            if grep -q ":warning: Warnings" /tmp/pr_validation_summary.md 2>/dev/null; then
-              gh pr edit "$PR_NUMBER" --add-label "requested-improvements" --repo "$REPO" || true
-              gh pr edit "$PR_NUMBER" --remove-label "passing-checks" --repo "$REPO" 2>/dev/null || true
-              gh pr edit "$PR_NUMBER" --remove-label "failing-checks" --repo "$REPO" 2>/dev/null || true
-            else
-              gh pr edit "$PR_NUMBER" --add-label "passing-checks" --repo "$REPO" || true
-              gh pr edit "$PR_NUMBER" --remove-label "failing-checks" --repo "$REPO" 2>/dev/null || true
-              gh pr edit "$PR_NUMBER" --remove-label "requested-improvements" --repo "$REPO" 2>/dev/null || true
-            fi
-          else
-            gh pr edit "$PR_NUMBER" --add-label "failing-checks" --repo "$REPO" || true
-            gh pr edit "$PR_NUMBER" --remove-label "passing-checks" --repo "$REPO" 2>/dev/null || true
-            gh pr edit "$PR_NUMBER" --remove-label "requested-improvements" --repo "$REPO" 2>/dev/null || true
-
-            # Assign reviewer
-            gh api "repos/$REPO/pulls/$PR_NUMBER/requested_reviewers" \
-              --method POST \
-              -f 'reviewers[]=amanintech' 2>/dev/null || true
-
-            # Record failure timestamp for expiry workflow
-            FAIL_TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-            EXISTING=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
-              --jq '.[] | select(.body | contains("agentkit-challenge-failed-at")) | .id' \
-              | head -1)
-
-            if [ -z "$EXISTING" ]; then
-              printf "%s\n" "<!-- agentkit-challenge-failed-at: $FAIL_TIMESTAMP -->" "" "Failure recorded at $FAIL_TIMESTAMP UTC. If this PR is not fixed within 4 weeks it will be automatically closed." > /tmp/fail_comment.md
-              gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
-                --method POST \
-                -f body="$(cat /tmp/fail_comment.md)" || true
-            fi
-          fi
-
+        with:
+          name: pr-warnings
+          path: out/warnings.txt
       - name: Fail job if validation errored
         if: always()
         run: |
